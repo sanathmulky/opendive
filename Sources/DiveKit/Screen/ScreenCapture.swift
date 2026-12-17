@@ -81,6 +81,25 @@ public enum ScreenError: Error, LocalizedError {
     }
 }
 
+private actor ShareableContentCache {
+    static let shared = ShareableContentCache()
+    private var cached: (content: SCShareableContent, fetchedAt: TimeInterval, displayIDs: [CGDirectDisplayID])?
+    private let ttl: TimeInterval = 2.5
+
+    func get(forceRefresh: Bool = false) async throws -> SCShareableContent {
+        let now = ProcessInfo.processInfo.systemUptime
+        let activeIDs = ScreenCapture.displays().map(\.id)
+        if !forceRefresh, let entry = cached,
+           now - entry.fetchedAt < ttl,
+           entry.displayIDs == activeIDs {
+            return entry.content
+        }
+        let fresh = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        cached = (fresh, now, activeIDs)
+        return fresh
+    }
+}
+
 public enum ScreenCapture {
     /// Active displays in Quartz global points, main display first.
     public static func displays() -> [(id: CGDirectDisplayID, frame: CGRect)] {
@@ -114,10 +133,11 @@ public enum ScreenCapture {
     }
 
     /// Captures the display without OpenDive's own windows (HUD, cursor, panel).
-    public static func capture(display id: CGDirectDisplayID, maxWidth: Int = 1440, includeOwnWindows: Bool = false, application: pid_t? = nil) async throws -> Frame {
+    public static func capture(display id: CGDirectDisplayID, maxWidth: Int? = nil, includeOwnWindows: Bool = false, application: pid_t? = nil) async throws -> Frame {
         guard CGPreflightScreenCaptureAccess() else { throw ScreenError.permission }
+        let targetMaxWidth = maxWidth ?? PerformanceConfig.captureMaxWidth
         let content: SCShareableContent
-        do { content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) }
+        do { content = try await ShareableContentCache.shared.get(forceRefresh: application != nil) }
         catch { throw ScreenError.capture(error.localizedDescription) }
         guard let display = content.displays.first(where: { $0.displayID == id }) else { throw ScreenError.noDisplay }
         let own = includeOwnWindows ? [] : content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
@@ -132,7 +152,7 @@ public enum ScreenCapture {
             filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
         }
         let config = SCStreamConfiguration()
-        let scale = min(1, Double(maxWidth) / Double(display.width))
+        let scale = min(1, Double(targetMaxWidth) / Double(display.width))
         config.width = Int(Double(display.width) * scale)
         config.height = Int(Double(display.height) * scale)
         config.showsCursor = false // Cursor position travels separately in the frame description.
@@ -148,10 +168,11 @@ public enum ScreenCapture {
         return Frame(image: image, bounds: bounds, displayID: id, capturedAt: started, frontPID: front)
     }
 
-    public static func encodeJPEG(_ image: CGImage, quality: Double = 0.72) -> Data? {
+    public static func encodeJPEG(_ image: CGImage, quality: Double? = nil) -> Data? {
+        let q = quality ?? PerformanceConfig.jpegQuality
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
-        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary)
         return CGImageDestinationFinalize(dest) ? data as Data : nil
     }
 }

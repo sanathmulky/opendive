@@ -4,10 +4,10 @@ import AppKit
 enum ButtonLocations {
     static func centers(pid: pid_t, frame: Frame) -> [String] {
         let app = AXUIElementCreateApplication(pid)
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.12
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.06
         func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
             guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-            AXUIElementSetMessagingTimeout(element, 0.04)
+            AXUIElementSetMessagingTimeout(element, 0.025)
             var result: CFTypeRef?
             return AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success ? result : nil
         }

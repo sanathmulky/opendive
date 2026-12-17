@@ -7,18 +7,49 @@ import AppKit
     public enum Phase: Equatable { case idle, connecting, listening, thinking, acting(String), said(String), finished(String), failed(String) }
 
     public struct Settings {
-        public var model = "gemini-4-live"
-        public var shareStartingDisplayOnly = UserDefaults.standard.bool(forKey: "shareStartingDisplayOnly")
-        public var shareStartingAppOnly = UserDefaults.standard.bool(forKey: "shareStartingAppOnly")
-        public var maxSteps = 60
-        /// Pause after desktop actions before the next screenshot (menus, page loads, animations).
+        public var model = PerformanceConfig.model
+        public var shareStartingDisplayOnly = PerformanceConfig.shareStartingDisplayOnly
+        public var shareStartingAppOnly = PerformanceConfig.shareStartingAppOnly
+        public var maxSteps = PerformanceConfig.maxSteps
         /// Play the model's voice. Off by default: replies appear as captions only.
-        public var voiceReplies = UserDefaults.standard.bool(forKey: "voiceReplies")
-        public var settle: Double = UserDefaults.standard.object(forKey: "settle") as? Double ?? 1.0
+        public var voiceReplies = PerformanceConfig.voiceReplies
+        /// Pause after desktop actions before the next screenshot (menus, page loads, animations).
+        public var settle: Double = PerformanceConfig.settleSeconds
+        public var instantLocalCommands = PerformanceConfig.instantLocalCommands
+        public var proactiveSpeechCapture = PerformanceConfig.proactiveSpeechCapture
+        public var axButtonHints = PerformanceConfig.axButtonHints
         public init() {}
     }
 
     public var settings = Settings()
+    private let warmer = SessionWarmer()
+
+    /// Syncs live agent & executor parameters from `PerformanceConfig`.
+    public func applySettings() {
+        settings.model = PerformanceConfig.model
+        settings.shareStartingDisplayOnly = PerformanceConfig.shareStartingDisplayOnly
+        settings.shareStartingAppOnly = PerformanceConfig.shareStartingAppOnly
+        settings.maxSteps = PerformanceConfig.maxSteps
+        settings.voiceReplies = PerformanceConfig.voiceReplies
+        settings.settle = PerformanceConfig.settleSeconds
+        settings.instantLocalCommands = PerformanceConfig.instantLocalCommands
+        settings.proactiveSpeechCapture = PerformanceConfig.proactiveSpeechCapture
+        settings.axButtonHints = PerformanceConfig.axButtonHints
+        executor.input.speedProfile = PerformanceConfig.cursorSpeed
+        executor.fastTargetCheck = PerformanceConfig.fastTargetCheck
+        if !PerformanceConfig.predictivePrewarm { warmer.discard() }
+    }
+
+    /// Pre-connects Gemini Live and pre-captures the display before the user hits Enter.
+    public func prewarm() {
+        guard !running else { return }
+        applySettings()
+        warmer.prewarm(model: settings.model, system: Self.systemPrompt())
+    }
+
+    public func discardPrewarm() {
+        warmer.discard()
+    }
     public var onPhase: ((Phase) -> Void)?
     public var onActivity: ((Bool, Bool) -> Void)?
     public private(set) var running = false { didSet { onActivity?(running, voiceActive) } }
@@ -135,7 +166,9 @@ import AppKit
           Check the new screenshot for the expected result before proceeding.
         - Close cookie or consent banners by choosing the most privacy-preserving option.
         - Never type passwords, buy things, or send messages unless the user explicitly asked.
-        - Speed matters most. Between steps do NOT speak at all: call computer immediately. Speech before a
+        - Speed matters most. Predict and batch confident deterministic sequences in one call (e.g., click a visible
+          search/text box then type TEXT, or scroll then click a visible target) rather than splitting trivial steps
+          across multiple turns. Between steps do NOT speak at all: call computer immediately. Speech before a
           tool call delays the action by seconds. Speak only once at the start (a few words) and at the end.
         - When the task is complete call computer with done TEXT,
           where TEXT is the result in the user's language.
@@ -174,14 +207,15 @@ import AppKit
             return Task.isCancelled ? nil : frame
         }
         let now = ProcessInfo.processInfo.systemUptime
-        let remaining = batch.failed ? 0.12 : 0.12 - (now - (batch.lastActionAt ?? now))
+        let initialDelay = min(0.06, settings.settle)
+        let remaining = batch.failed ? 0.08 : initialDelay - (now - (batch.lastActionAt ?? now))
         if remaining > 0 { try? await Task.sleep(nanoseconds: UInt64(remaining * 1e9)) }
         guard !Task.isCancelled, var last = await capture() else { return nil }
-        let deadline = Date().addingTimeInterval(max(0, settings.settle - 0.12))
+        let deadline = Date().addingTimeInterval(max(0, settings.settle - initialDelay))
         let region = focus.map { FrameDiff.region(around: $0.x, $0.y, radius: 350) } ?? CGRect(x: 0, y: 0, width: 1000, height: 1000)
         while Date() < deadline {
             // capturedAt precedes the capture request. A slow request cannot count as stable pixels.
-            try? await Task.sleep(nanoseconds: 90_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
             guard !Task.isCancelled, let next = await capture() else { return nil }
             let change = FrameDiff.change(last, next, region: region) ?? .infinity
             last = next
@@ -206,8 +240,45 @@ import AppKit
     public func start(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        applySettings()
         lastTask = text; lastWasVoice = false
+        if settings.instantLocalCommands, !settings.shareStartingAppOnly,
+           let fast = PredictiveCommands.match(text) {
+            runInstant(fast, raw: text)
+            return
+        }
         begin(text)
+    }
+
+    /// Executes an unambiguous local command immediately (<50 ms) with zero model round-trip.
+    private func runInstant(_ match: PredictiveCommands.Match, raw: String) {
+        stop(nil)
+        executor.reset()
+        generation += 1
+        let gen = generation
+        task = Task { [weak self] in
+            guard let self, isCurrent(gen), !Task.isCancelled else { return }
+            running = true
+            executingScript = true
+            defer { if isCurrent(gen) { executingScript = false; task = nil; running = false } }
+            let log = TaskLog(task: "instant: " + raw); self.log = log; executor.log = log
+            emit(gen, .acting(match.summary))
+            await returnFocus()
+            guard isCurrent(gen), !Task.isCancelled else { return }
+            let screen = ScreenCapture.displayUnderPointer()
+            let bounds = CGDisplayBounds(screen)
+            let dummy = Frame(jpeg: Data(), pixelSize: bounds.size, bounds: bounds, displayID: screen,
+                              frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+            let batch = await executor.run(match.lines, on: dummy, step: 1)
+            guard isCurrent(gen), !Task.isCancelled else { return }
+            log.event("instantResult", ["output": batch.report, "ok": !batch.failed])
+            if batch.failed {
+                // Fall back seamlessly to Gemini Live if the local shortcut didn't apply.
+                begin(raw)
+            } else {
+                emit(gen, .finished(match.summary))
+            }
+        }
     }
 
     private func begin(_ prompt: String) {
@@ -357,13 +428,20 @@ import AppKit
             return fail(gen, ScreenError.permission.localizedDescription)
         }
         let live: any LiveTransport
+        var prewarmedFrame: Frame?
+        var alreadyConnecting = false
         if let factory = transportFactory {
             do { live = try factory(settings.model, Self.systemPrompt()) }
             catch { return fail(gen, "Could not initialize model transport.") }
+        } else if let warm = warmer.take(model: settings.model) {
+            live = warm.live
+            prewarmedFrame = warm.frame
+            alreadyConnecting = true
+            log.event("prewarmHit", ["hasFrame": warm.frame != nil])
         } else if let key = Credentials.geminiKey() {
             live = GeminiLive(apiKey: key, model: settings.model, system: Self.systemPrompt())
         } else {
-            return fail(gen, "No Gemini API key. Choose OpenDive → Gemini API Key… to save one.")
+            return fail(gen, "No Gemini API key. Choose OpenDive → Settings… to save one.")
         }
         await returnFocus()
         guard isCurrent(gen), !Task.isCancelled else { return }
@@ -382,8 +460,8 @@ import AppKit
             if isCurrent(gen) { session = nil; voiceActive = false; self.live = nil; waitingForModel = false; executor.input.releaseAll() }
         }
         emit(gen, .connecting)
-        log.event("live", ["model": settings.model])
-        live.connect()
+        log.event("live", ["model": settings.model, "prewarmed": alreadyConnecting])
+        if !alreadyConnecting { live.connect() }
         lastEvent = Date()
         let watchdog = Task { [weak self] in
             while !Task.isCancelled {
@@ -490,7 +568,16 @@ import AppKit
             switch event {
             case .ready:
                 connected = true
-                guard let f = await capture() else { return }
+                let readyFrame: Frame?
+                if pinned == nil, sharedDisplay == nil, let warm = prewarmedFrame,
+                   ProcessInfo.processInfo.systemUptime - warm.capturedAt < 2.2,
+                   warm.frontPID == NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                    readyFrame = warm
+                    prewarmedFrame = nil
+                } else {
+                    readyFrame = await capture()
+                }
+                guard let f = readyFrame else { return }
                 frame = f
                 if let text {
                     let updates = steering.map { "\nUpdated user request: " + $0 }.joined()
@@ -513,15 +600,29 @@ import AppKit
                         voice.onRouteChange = { [weak live] in live?.close("Audio device changed. Restart voice.") }
                         voice.onSpeechStart = { [weak self, weak voice] in
                             Task { @MainActor in
-                                guard let self, self.isCurrent(gen), state.batch != nil, !self.executor.reviewing else { return }
-                                state.awaitingSpeech = true
-                                self.interruptSession()
-                                voice?.flush()
-                                self.emit(gen, .listening)
-                                let ticket = state.ticket
-                                try? await Task.sleep(for: .seconds(5))
-                                guard self.isCurrent(gen), state.awaitingSpeech, state.sameIntent(ticket) else { return }
-                                self.emit(gen, .said("Paused. Please repeat your request or type it."))
+                                guard let self, self.isCurrent(gen), !self.executor.reviewing else { return }
+                                if state.batch != nil {
+                                    state.awaitingSpeech = true
+                                    self.interruptSession()
+                                    voice?.flush()
+                                    self.emit(gen, .listening)
+                                    let ticket = state.ticket
+                                    try? await Task.sleep(for: .seconds(5))
+                                    guard self.isCurrent(gen), state.awaitingSpeech, state.sameIntent(ticket) else { return }
+                                    self.emit(gen, .said("Paused. Please repeat your request or type it."))
+                                } else if self.settings.proactiveSpeechCapture, !self.waitingForModel,
+                                          Date().timeIntervalSince(lastFrameSent) > 0.65 {
+                                    // Predictively send a fresh frame as soon as speech starts so Gemini
+                                    // already sees the current screen before the sentence finishes.
+                                    if let f = await capture() {
+                                        guard self.isCurrent(gen), !Task.isCancelled else { return }
+                                        if let prev = frame, prev.displayID == f.displayID, prev.bounds == f.bounds,
+                                           prev.frontPID == f.frontPID, prev.jpeg == f.jpeg { return }
+                                        frame = f
+                                        live.sendFrame(f.jpeg, text: "Current screen.\n" + self.describe(f), turnComplete: false)
+                                        lastFrameSent = Date()
+                                    }
+                                }
                             }
                         }
                         voice.onMicrophone = { [weak live] pcm in live?.sendAudio(pcm); meter.add(pcm) }
@@ -829,7 +930,7 @@ import AppKit
         if executor.sharedApp != nil { lines.append("Only the starting app is shared. Stay in that app.") }
         else if let front = NSWorkspace.shared.frontmostApplication?.localizedName { lines.append("Frontmost app: \(front).") }
         if executor.userInterrupted { lines.append("Prior commands were interrupted. Re-check the screen and latest request.") }
-        if let pid = f.frontPID, executor.sharedApp?.processIdentifier == pid {
+        if settings.axButtonHints, let pid = f.frontPID {
             let buttons = ButtonLocations.centers(pid: pid, frame: f)
             if !buttons.isEmpty { lines.append("Visible button centers in reading order, X,Y on the 0-1000 grid. Match these to the picture and use the exact coordinates: " + buttons.joined(separator: " | ")) }
         }

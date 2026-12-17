@@ -22,6 +22,8 @@ public struct InputError: LocalizedError, CustomStringConvertible, Sendable {
     public var onPointer: ((CGPoint) -> Void)?
     /// Default pointer speed for `move` without SPEED.
     public var defaultSpeed: Command.Speed = .balanced
+    /// Active speed profile driving default cursor glide, click hold, typing & drag timings.
+    public var speedProfile: CursorSpeedProfile = PerformanceConfig.cursorSpeed
 
     private var heldKeys: [String: CGKeyCode] = [:]
     private var heldModifiers: [String: (code: CGKeyCode, flag: CGEventFlags)] = [:]
@@ -139,10 +141,10 @@ public struct InputError: LocalizedError, CustomStringConvertible, Sendable {
 
     // MARK: pointer
 
-    /// Motion duration: T = (600 / rate) · ln(1 + d/150) / ln 5, capped at 1.2 s.
-    nonisolated public static func motionDuration(distance: Double, rate: Double = 2400) -> Double {
+    /// Motion duration: T = (600 / rate) · ln(1 + d/150) / ln 5, capped at `maxDuration`.
+    nonisolated public static func motionDuration(distance: Double, rate: Double = 2400, maxDuration: Double = 1.2) -> Double {
         guard distance > 1 else { return 0 }
-        return min(1.2, (600 / rate) * log(1 + distance / 150) / log(5))
+        return min(maxDuration, (600 / rate) * log(1 + distance / 150) / log(5))
     }
 
     nonisolated public static func duration(distance: Double, speed: Command.Speed) -> Double {
@@ -152,6 +154,12 @@ public struct InputError: LocalizedError, CustomStringConvertible, Sendable {
         case .deliberate: return motionDuration(distance: distance, rate: 900)
         case .pointsPerSecond(let v): return min(3, distance / v)
         }
+    }
+
+    private func profileDuration(distance: Double, explicit speed: Command.Speed?) -> Double {
+        if let speed { return Self.duration(distance: distance, speed: speed) }
+        guard let rate = speedProfile.motionRate else { return 0 }
+        return Self.motionDuration(distance: distance, rate: rate, maxDuration: speedProfile.maxMotionDuration)
     }
 
     public func move(to target: CGPoint, speed: Command.Speed? = nil) async throws {
@@ -171,13 +179,13 @@ public struct InputError: LocalizedError, CustomStringConvertible, Sendable {
         let start = pointer
         let distance = hypot(target.x - start.x, target.y - start.y)
         let reduced = separatePointer && heldButtons.isEmpty && NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let duration = Self.duration(distance: distance, speed: reduced ? .fast : speed ?? defaultSpeed)
-        let steps = duration == 0 ? 1 : max(4, Int(duration * 120))
+        let duration = reduced ? 0 : profileDuration(distance: distance, explicit: speed)
+        let steps = duration == 0 ? 1 : max(3, Int(duration * 120))
         let held = heldButtons.first.map { Self.events(for: $0) }
-        // Minimum-jerk easing with a slight arc, so the motion reads as a hand, not a teleport.
+        // Minimum-jerk easing with a subtle arc, scaled down at high speed for direct precision.
         // Drags stay straight so the drop point is exact.
         let normal = distance > 0 ? CGPoint(x: -(target.y - start.y) / distance, y: (target.x - start.x) / distance) : .zero
-        let bow = held == nil ? min(40, distance * 0.08) : 0
+        let bow = held == nil ? min(speedProfile.maxBow, distance * 0.06) : 0
         for i in 1...steps {
             // Stop means stop: no more pointer events once the task is cancelled.
             try Task.checkCancellation()
@@ -217,16 +225,16 @@ public struct InputError: LocalizedError, CustomStringConvertible, Sendable {
             guard !interrupted() else { throw InputError("Click interrupted.") }
             try mouse(ev.down, p, ev.cg, clicks: Int64(i), to: target, beforeDispatch: i == 1 ? beforeDispatch : nil)
             onPress?(true)
-            try? await Task.sleep(nanoseconds: 30_000_000)
+            try? await Task.sleep(nanoseconds: speedProfile.clickHoldNs)
             try mouse(ev.up, p, ev.cg, clicks: Int64(i), to: target)
             onPress?(false)
-            if i < count { try? await Task.sleep(nanoseconds: 60_000_000) }
+            if i < count { try? await Task.sleep(nanoseconds: speedProfile.doubleClickGapNs) }
         }
     }
 
     public func click(_ p: CGPoint, button: Command.Button = .left, count: Int = 1) async throws {
         try await move(to: p)
-        try await Task.sleep(nanoseconds: 70_000_000) // let hover state settle before pressing
+        try await Task.sleep(nanoseconds: speedProfile.hoverSettleNs) // let hover state settle before pressing
         guard hypot(pointer.x - p.x, pointer.y - p.y) <= 4 else {
             throw InputError("Pointer did not reach the requested target.")
         }
@@ -240,9 +248,9 @@ public struct InputError: LocalizedError, CustomStringConvertible, Sendable {
         try beforeDown()
         try hold("left")
         defer { releaseAll() }
-        try? await Task.sleep(nanoseconds: 90_000_000)
-        try await move(to: b, speed: .deliberate)
-        try? await Task.sleep(nanoseconds: 60_000_000)
+        try? await Task.sleep(nanoseconds: speedProfile.dragPreMoveNs)
+        try await move(to: b, speed: .pointsPerSecond(speedProfile.dragRate))
+        try? await Task.sleep(nanoseconds: speedProfile.dragPostMoveNs)
         try Task.checkCancellation()
     }
 
@@ -271,7 +279,7 @@ public struct InputError: LocalizedError, CustomStringConvertible, Sendable {
             guard try destination(at: p) == target else { throw InputError("Scroll target changed.") }
             try send(index == 0 ? 1 : 2, dy, dx)
             began = true
-            try await Task.sleep(nanoseconds: units == .line ? 30_000_000 : 16_000_000)
+            try await Task.sleep(nanoseconds: units == .line ? speedProfile.scrollLineDelayNs : 10_000_000)
         }
     }
 
@@ -354,16 +362,16 @@ public struct InputError: LocalizedError, CustomStringConvertible, Sendable {
                 post(CGEvent(keyboardEventSource: source, virtualKey: m.code, keyDown: true), extraFlags: down)
             }
             post(keyDown, extraFlags: all)
-            try? await Task.sleep(nanoseconds: 25_000_000)
+            try? await Task.sleep(nanoseconds: speedProfile.keyHoldNs)
             post(CGEvent(keyboardEventSource: source, virtualKey: main, keyDown: false), extraFlags: all)
             for m in mods.reversed() {
                 down.remove(m.flag)
                 post(CGEvent(keyboardEventSource: source, virtualKey: m.code, keyDown: false), extraFlags: down)
             }
             // Allow the focused app to process each repeat.
-            if i < count - 1 { try? await Task.sleep(nanoseconds: 140_000_000) }
+            if i < count - 1 { try? await Task.sleep(nanoseconds: speedProfile.keyRepeatGapNs) }
         }
-        try? await Task.sleep(nanoseconds: 40_000_000)
+        try? await Task.sleep(nanoseconds: speedProfile.keyTrailingNs)
     }
 
     /// Types literal text as Unicode key events. Input methods (Pinyin, Japanese…)
@@ -400,7 +408,7 @@ public struct InputError: LocalizedError, CustomStringConvertible, Sendable {
                     chunk.withUnsafeBufferPointer { e?.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress) }
                     post(e)
                 }
-                try await Task.sleep(nanoseconds: 10_000_000)
+                try await Task.sleep(nanoseconds: speedProfile.typeChunkDelayNs)
             }
         }
         if previous != nil { try await Task.sleep(nanoseconds: 150_000_000) }

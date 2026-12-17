@@ -38,6 +38,7 @@ public final class GeminiLive: LiveTransport, @unchecked Sendable {
     private let setup: [String: Any]
     private let lock = NSLock()
     private var closed = false
+    public var isClosed: Bool { lock.withLock { closed } }
     private var pendingAudio = 0
 
     public static let endpoint = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
@@ -62,8 +63,8 @@ public final class GeminiLive: LiveTransport, @unchecked Sendable {
             "inputAudioTranscription": [String: Any](),
             // End the user's turn quickly after they stop talking (default waits much longer).
             "realtimeInputConfig": ["automaticActivityDetection": [
-                "silenceDurationMs": UserDefaults.standard.object(forKey: "silenceMs") as? Int ?? 350,
-                "prefixPaddingMs": 120,
+                "silenceDurationMs": PerformanceConfig.silenceMs,
+                "prefixPaddingMs": 100,
                 "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH"]],
             // Images and audio fill the context fast; slide the window instead of ending the session.
             "contextWindowCompression": ["slidingWindow": [String: Any]()],
@@ -72,13 +73,13 @@ public final class GeminiLive: LiveTransport, @unchecked Sendable {
         (events, continuation) = AsyncStream.makeStream(of: Event.self)
     }
 
-    /// A/B knobs (defaults write io.opendive.agent …): mediaResolution LOW|MEDIUM|HIGH,
-    /// thinkingBudget (Int; 0 = no thinking).
+    /// A/B knobs (Settings or defaults write io.opendive.agent …): mediaResolution LOW|MEDIUM|HIGH,
+    /// thinkingBudget (Int; 0 = fastest/no thinking, -1 = model default).
     static func generationConfig() -> [String: Any] {
-        let d = UserDefaults.standard
         var c: [String: Any] = ["responseModalities": ["AUDIO"],
-                                "mediaResolution": "MEDIA_RESOLUTION_" + (d.string(forKey: "mediaResolution") ?? "HIGH")]
-        if let budget = d.object(forKey: "thinkingBudget") as? Int { c["thinkingConfig"] = ["thinkingBudget": budget] }
+                                "mediaResolution": "MEDIA_RESOLUTION_" + PerformanceConfig.mediaResolution]
+        let budget = PerformanceConfig.thinkingBudget
+        if budget >= 0 { c["thinkingConfig"] = ["thinkingBudget": budget] }
         return c
     }
 

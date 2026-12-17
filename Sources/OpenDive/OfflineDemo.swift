@@ -17,9 +17,11 @@ struct OfflineExample {
     }
 }
 
+private typealias ViewState = SwiftUI.State
+
 struct OfflineDemo: View {
-    @State private var example = OfflineExample()
-    @State private var replay = 0
+    @ViewState private var example = OfflineExample()
+    @ViewState private var replay = 0
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     var body: some View {

@@ -442,10 +442,12 @@ struct SetupView: View {
     }
 }
 
+private typealias ViewState = SwiftUI.State
+
 private struct StopPractice: View {
     let finish: () -> Void
-    @State private var first: TimeInterval?
-    @State private var stopped = false
+    @ViewState private var first: TimeInterval?
+    @ViewState private var stopped = false
     @FocusState private var focused: Bool
     var body: some View {
         VStack(spacing: 20) {

@@ -13,6 +13,12 @@ import AppKit
     var onClose: (() -> Void)?
     /// Mic button: start or end a voice conversation.
     var onVoice: (() -> Void)?
+    /// Settings gear button inside the composer capsule.
+    var onSettings: (() -> Void)?
+    /// Called when the composer opens so the agent can predictively pre-warm the live session.
+    var onOpen: (() -> Void)?
+    /// Called when the composer is dismissed without submitting.
+    var onDismiss: (() -> Void)?
     /// A voice session is open: the placeholder becomes "Talk or type" and the mic fills.
     var voice = false {
         didSet {
@@ -24,6 +30,7 @@ import AppKit
         }
     }
     private var mic = NSButton()
+    private var settingsBtn = NSButton()
     /// Placeholder switches while a task runs (typing then steers it).
     var running = false {
         didSet {
@@ -73,8 +80,8 @@ import AppKit
             panel.alphaValue = 0
             panel.makeKeyAndOrderFront(nil)
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.42
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.25, 0.36, 1)
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.12, 0.36, 1)
                 panel.animator().setFrame(final, display: true)
                 panel.animator().alphaValue = 1
             }
@@ -85,16 +92,18 @@ import AppKit
         }
         panel.makeFirstResponder(field)
         field.currentEditor()?.selectAll(nil)
+        onOpen?()
     }
 
     /// Back into the Dock.
     func dismiss() {
         guard panel.isVisible, !hiding else { return }
         hiding = true
+        onDismiss?()
         let f = panel.frame
         let end = f.offsetBy(dx: 0, dy: dockY() - f.minY - f.height * 0.5)
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.25
+            ctx.duration = 0.14
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().setFrame(end, display: true)
             panel.animator().alphaValue = 0
@@ -104,13 +113,12 @@ import AppKit
     }
 
     /// Flies to the pointer and fades, handing over to the companion.
-    /// Flies to the pointer and fades (a task started; the companion takes over there).
     func flyToPointer() {
         guard panel.isVisible, !hiding else { return }
         hiding = true
         let m = NSEvent.mouseLocation
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.32
+            ctx.duration = 0.16
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.5, 0, 0.2, 1)
             let f = panel.frame
             panel.animator().setFrame(f.offsetBy(dx: m.x - f.minX - Self.inset, dy: m.y - f.maxY + Self.inset), display: true)
@@ -185,7 +193,7 @@ import AppKit
         root.addSubview(glass)
         root.addSubview(rim)
 
-        field.frame = NSRect(x: 26, y: (Self.capsule.height - 24) / 2, width: Self.capsule.width - 26 - 56, height: 24)
+        field.frame = NSRect(x: 26, y: (Self.capsule.height - 24) / 2, width: Self.capsule.width - 26 - 90, height: 24)
         setPlaceholder("Control computer")
         field.font = .systemFont(ofSize: 18, weight: .medium)
         field.textColor = NSColor(white: 0.12, alpha: 1)
@@ -194,6 +202,16 @@ import AppKit
         field.delegate = self
         field.autoresizingMask = [.width]
         glass.addSubview(field)
+
+        settingsBtn = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "OpenDive Settings")!,
+                               target: self, action: #selector(openSettings))
+        settingsBtn.isBordered = false
+        settingsBtn.symbolConfiguration = .init(pointSize: 16, weight: .regular)
+        settingsBtn.contentTintColor = NSColor(white: 0.42, alpha: 1)
+        settingsBtn.frame = NSRect(x: Self.capsule.width - 82, y: (Self.capsule.height - 30) / 2, width: 30, height: 30)
+        settingsBtn.autoresizingMask = [.minXMargin]
+        settingsBtn.toolTip = "Settings (⌘,)"
+        glass.addSubview(settingsBtn)
 
         mic = NSButton(image: NSImage(systemSymbolName: "mic", accessibilityDescription: "Speak to OpenDive")!,
                        target: self, action: #selector(dictate))
@@ -240,6 +258,10 @@ import AppKit
 
     @objc private func dictate() {
         onVoice?()
+    }
+
+    @objc private func openSettings() {
+        onSettings?()
     }
 
     // MARK: keys

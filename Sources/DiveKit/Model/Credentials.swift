@@ -65,6 +65,53 @@ extension Credentials {
         return String(data: data, encoding: .utf8)
     }
 
+    public static func keySourceDescription(searchFrom start: URL = Bundle.main.bundleURL) -> String {
+        let env = ProcessInfo.processInfo.environment
+        for n in names { if let v = env[n], !v.isEmpty { return "Environment (\(n))" } }
+        if savedKey() != nil { return "Saved in macOS Keychain" }
+        if geminiKey(searchFrom: start) != nil { return "Loaded from .env file" }
+        return "Not configured"
+    }
+
+    public static var hasSavedKeychainKey: Bool { savedKey() != nil }
+
+    /// Verifies the active key against the Gemini API without ever returning or logging the key.
+    public static func testKey(model: String) async -> (ok: Bool, latencyMs: Int, message: String) {
+        guard let key = geminiKey() else {
+            return (false, 0, "No Gemini API key configured.")
+        }
+        let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst("models/".count)) : model
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(cleanModel)") else {
+            return (false, 0, "Invalid model name.")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            guard let http = resp as? HTTPURLResponse else {
+                return (false, ms, "Unexpected response from Gemini API.")
+            }
+            switch http.statusCode {
+            case 200:
+                return (true, ms, "\(cleanModel) ready (\(ms) ms)")
+            case 401, 403:
+                return (false, ms, "API key rejected (HTTP \(http.statusCode)).")
+            case 404:
+                return (false, ms, "Model '\(cleanModel)' not found for this key (HTTP 404).")
+            case 429:
+                return (false, ms, "Rate limited or quota exhausted (HTTP 429).")
+            default:
+                return (false, ms, "Gemini returned HTTP \(http.statusCode).")
+            }
+        } catch {
+            let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            return (false, ms, "Network error: \(error.localizedDescription)")
+        }
+    }
+
     public static func saveKey(_ key: String?) throws {
         var status: OSStatus
         if let key {

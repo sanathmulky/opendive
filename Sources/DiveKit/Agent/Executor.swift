@@ -67,11 +67,23 @@ public enum InkEvent: Sendable {
         try await ScreenCapture.capture(display: previous.displayID, application: application)
     }
 
+    /// Skip the redundant pre-click full-screen re-capture when the observation frame is fresh (<1.2 s)
+    /// and the frontmost app has not changed. Always re-verifies for approved/risky clicks and drags.
+    public var fastTargetCheck: Bool = PerformanceConfig.fastTargetCheck
+
     // Compare against the actual frame delivered to the model, including after a review.
-    private func checkTarget(_ point: CGPoint, on frame: Frame) async throws {
+    private func checkTarget(_ point: CGPoint, on frame: Frame, forceFreshCapture: Bool = false) async throws {
         // A local script can compare captured pixels directly without encoding JPEG.
         guard frame.image != nil || !frame.jpeg.isEmpty else { throw InputError("Missing target image.") }
         guard let grid = frame.grid(point) else { throw InputError("Target outside observation.") }
+        let age = ProcessInfo.processInfo.systemUptime - frame.capturedAt
+        if !forceFreshCapture, fastTargetCheck, age < 1.2,
+           let expectedPID = frame.frontPID,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID,
+           !userInterrupted {
+            log?.event("targetCheckFast", ["ageMs": Int(age * 1000)])
+            return
+        }
         let fresh = try await inspectFrame(frame, sharedApp?.processIdentifier)
         try Task.checkCancellation()
         guard !userInterrupted, fresh.frontPID == frame.frontPID,
@@ -159,7 +171,7 @@ public enum InkEvent: Sendable {
 
     public enum UserActivity: Sendable { case pointer, button, key }
     public struct QuietPeriods: Sendable {
-        public var pointer = 0.5, button = 1.0, key = 0.8
+        public var pointer = 0.25, button = 0.45, key = 0.35
         public init() {}
     }
     public var quiet = QuietPeriods()
@@ -291,10 +303,10 @@ public enum InkEvent: Sendable {
                         guard approvalTime() < review.deadline, reviewTarget(review.point) == review.target else {
                             throw InputError("Approval expired or target changed.")
                         }
-                        try await checkTarget(review.point, on: approvalFrame)
+                        try await checkTarget(review.point, on: approvalFrame, forceFreshCapture: true)
                         if case .click = command {
                             try await input.move(to: review.point)
-                            try await Task.sleep(nanoseconds: 70_000_000)
+                            try await Task.sleep(nanoseconds: input.speedProfile.hoverSettleNs)
                             guard hypot(input.pointer.x - review.point.x, input.pointer.y - review.point.y) <= 4 else {
                                 throw InputError("Approved pointer target changed.")
                             }
@@ -416,7 +428,7 @@ public enum InkEvent: Sendable {
                 throw InputError("Use an explicit https or http web address in a recognized browser with no keys held.")
             }
             try await input.press(["cmd", "l"])
-            try? await Task.sleep(nanoseconds: 150_000_000)
+            try? await Task.sleep(nanoseconds: 80_000_000)
             try input.checkOwner(owner)
             guard let addressField = ActionRisk.focus(owner) else { throw InputError("Cannot verify address field.") }
             try await input.press(["cmd", "a"])
@@ -433,7 +445,7 @@ public enum InkEvent: Sendable {
                 try await input.approachClick(at: p) {
                     try await self.checkTarget(p, on: frame)
                 }
-                try await Task.sleep(nanoseconds: 70_000_000)
+                try await Task.sleep(nanoseconds: input.speedProfile.hoverSettleNs)
                 try refuseOwnWindow(at: p)
                 guard hypot(input.pointer.x - p.x, input.pointer.y - p.y) <= 4 else {
                     throw InputError("Pointer did not reach the requested target.")
@@ -466,7 +478,7 @@ public enum InkEvent: Sendable {
             let start = frame.point(x1, y1), end = frame.point(x2, y2)
             guard !input.holdsAnything else { throw InputError("Release held input before dragging.") }
             try checkUnreviewedClick(start)
-            try await checkTarget(start, on: frame)
+            try await checkTarget(start, on: frame, forceFreshCapture: true)
             try await input.drag(from: start, to: end) {
                 try validate(command, frame: frame)
                 try refuseOwnWindow(at: input.pointer)

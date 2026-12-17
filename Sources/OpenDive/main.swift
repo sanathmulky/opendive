@@ -5,6 +5,7 @@ import DiveKit
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     let agent = Agent()
     let setup = Setup()
+    let settingsWindow = SettingsWindowController()
     let interrupted = InterruptedTask()
     private var recoveryItem: NSMenuItem?
     private var trackingRequest = false
@@ -57,7 +58,15 @@ import DiveKit
         NSApp.setActivationPolicy(.regular)   // a Dock app
         agent.settingUp = { [weak self] in self?.setup.visible == true }
         if let model = UserDefaults.standard.string(forKey: "model") { agent.settings.model = model }
+        agent.applySettings()
         configurePointer()
+        settingsWindow.onSettingsChanged = { [weak self] in
+            guard let self else { return }
+            self.agent.applySettings()
+            if !self.agent.running { self.configurePointer() }
+            self.syncMenuStates()
+        }
+        settingsWindow.onOpenPermissions = { [weak self] in self?.reviewPermissions() }
         agent.executor.input.onPress = { [weak self] down in self?.companion.press(down) }
         agent.executor.input.onPointer = { [weak self] p in self?.companion.point(at: p) }
         // Stop reasons, verbatim.
@@ -103,6 +112,9 @@ import DiveKit
             if self.agent.voiceActive { self.confirm.finish(false); self.agent.stop("Stopped from composer") }
             else if self.ready(voice: true) { self.agent.startVoice() }
         }
+        composer.onSettings = { [weak self] in self?.openSettings() }
+        composer.onOpen = { [weak self] in self?.agent.prewarm() }
+        composer.onDismiss = { [weak self] in self?.agent.discardPrewarm() }
         composer.canSubmit = { [weak self] in self?.ready() ?? false }
         composer.onSubmit = { [weak self] text in
             guard let self else { return }
@@ -182,6 +194,8 @@ import DiveKit
         let app = NSMenu()
         app.addItem(withTitle: "About OpenDive", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
+        app.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        app.addItem(.separator())
         app.addItem(withTitle: "Show OpenDive", action: #selector(openBar), keyEquivalent: "n")
         recoveryItem = app.addItem(withTitle: "Review Interrupted Request…", action: #selector(reviewInterrupted), keyEquivalent: "")
         recoveryItem?.isHidden = interrupted.request == nil
@@ -253,8 +267,26 @@ import DiveKit
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
         menu.addItem(withTitle: "Show OpenDive", action: #selector(openBar), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: "").target = self
         if agent.running { menu.addItem(withTitle: "Stop OpenDive", action: #selector(stopFromDock), keyEquivalent: "").target = self }
         return menu
+    }
+
+    @objc func openSettings() {
+        settingsWindow.show()
+    }
+
+    private func syncMenuStates() {
+        guard let appMenu = NSApp.mainMenu?.items.first?.submenu else { return }
+        for item in appMenu.items {
+            switch item.action {
+            case #selector(togglePointer(_:)): item.state = agent.executor.input.separatePointer ? .off : .on
+            case #selector(togglePanel(_:)): item.state = PerformanceConfig.pinSessionPanel ? .on : .off
+            case #selector(toggleAppScope(_:)): item.state = agent.settings.shareStartingAppOnly ? .on : .off
+            case #selector(toggleScope(_:)): item.state = agent.settings.shareStartingDisplayOnly ? .on : .off
+            default: break
+            }
+        }
     }
 
     @objc private func editKey() {
