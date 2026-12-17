@@ -207,22 +207,24 @@ import AppKit
             return Task.isCancelled ? nil : frame
         }
         let now = ProcessInfo.processInfo.systemUptime
-        let initialDelay = min(0.06, settings.settle)
-        let remaining = batch.failed ? 0.08 : initialDelay - (now - (batch.lastActionAt ?? now))
+        let fastMode = settings.settle < 0.8
+        let initialDelay = fastMode ? min(0.055, settings.settle) : 0.12
+        let pollNs: UInt64 = fastMode ? 50_000_000 : 90_000_000
+        let remaining = batch.failed ? initialDelay : initialDelay - (now - (batch.lastActionAt ?? now))
         if remaining > 0 { try? await Task.sleep(nanoseconds: UInt64(remaining * 1e9)) }
         guard !Task.isCancelled, var last = await capture() else { return nil }
         let deadline = Date().addingTimeInterval(max(0, settings.settle - initialDelay))
         let region = focus.map { FrameDiff.region(around: $0.x, $0.y, radius: 350) } ?? CGRect(x: 0, y: 0, width: 1000, height: 1000)
         while Date() < deadline {
             // capturedAt precedes the capture request. A slow request cannot count as stable pixels.
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(nanoseconds: pollNs)
             guard !Task.isCancelled, let next = await capture() else { return nil }
             let change = FrameDiff.change(last, next, region: region) ?? .infinity
             last = next
             if change < 0.6 { break }
         }
-        // This frame goes to the model next: encode it off the main actor.
-        await last.prepareJPEG()
+        // Overlap AX button discovery with off-main-actor JPEG encoding.
+        await prepareFrameAndButtons(last)
         return Task.isCancelled ? nil : last
     }
 
@@ -250,12 +252,26 @@ import AppKit
         begin(text)
     }
 
+    /// Cache of AX button centers keyed by frame observationID so `prepareFrameAndButtons`
+    /// can compute them concurrently while JPEG encoding runs off the main actor.
+    private var cachedButtons: (id: String, centers: [String])?
+
+    private func prepareFrameAndButtons(_ frame: Frame) async {
+        let jpegTask = Task.detached(priority: .userInitiated) { _ = frame.jpeg }
+        if settings.axButtonHints, let pid = frame.frontPID {
+            let centers = ButtonLocations.centers(pid: pid, frame: frame)
+            cachedButtons = (frame.observationID, centers)
+        }
+        await jpegTask.value
+    }
+
     /// Executes an unambiguous local command immediately (<50 ms) with zero model round-trip.
     private func runInstant(_ match: PredictiveCommands.Match, raw: String) {
         stop(nil)
         executor.reset()
         generation += 1
         let gen = generation
+        let t0 = ProcessInfo.processInfo.systemUptime
         task = Task { [weak self] in
             guard let self, isCurrent(gen), !Task.isCancelled else { return }
             running = true
@@ -271,11 +287,13 @@ import AppKit
                               frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
             let batch = await executor.run(match.lines, on: dummy, step: 1)
             guard isCurrent(gen), !Task.isCancelled else { return }
-            log.event("instantResult", ["output": batch.report, "ok": !batch.failed])
+            let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
+            log.event("instantResult", ["output": batch.report, "ok": !batch.failed, "ms": elapsedMs])
             if batch.failed {
                 // Fall back seamlessly to Gemini Live if the local shortcut didn't apply.
                 begin(raw)
             } else {
+                LatencyTracker.shared.recordInstant(ms: elapsedMs)
                 emit(gen, .finished(match.summary))
             }
         }
@@ -460,6 +478,8 @@ import AppKit
             if isCurrent(gen) { session = nil; voiceActive = false; self.live = nil; waitingForModel = false; executor.input.releaseAll() }
         }
         emit(gen, .connecting)
+        let sessionStartUptime = ProcessInfo.processInfo.systemUptime
+        var firstRequestSentAt: TimeInterval?
         log.event("live", ["model": settings.model, "prewarmed": alreadyConnecting])
         if !alreadyConnecting { live.connect() }
         lastEvent = Date()
@@ -540,7 +560,7 @@ import AppKit
             do {
                 if pinned?.isTerminated == true { throw ScreenError.capture("Shared app closed.") }
                 let f = try await captureFrame(display, pinned?.processIdentifier)
-                if prepare || log.level == .debug { await f.prepareJPEG() }
+                if prepare || log.level == .debug { await prepareFrameAndButtons(f) }
                 if let pinned, pinned.isTerminated || !pinned.isActive { throw ScreenError.capture("Shared app lost focus.") }
                 guard isCurrent(gen), !Task.isCancelled else { return nil }
                 log.frame(step, f)
@@ -568,9 +588,11 @@ import AppKit
             switch event {
             case .ready:
                 connected = true
+                let connectMs = Int((ProcessInfo.processInfo.systemUptime - sessionStartUptime) * 1000)
+                let capStart = ProcessInfo.processInfo.systemUptime
                 let readyFrame: Frame?
                 if pinned == nil, sharedDisplay == nil, let warm = prewarmedFrame,
-                   ProcessInfo.processInfo.systemUptime - warm.capturedAt < 2.2,
+                   ProcessInfo.processInfo.systemUptime - warm.capturedAt < 3.0,
                    warm.frontPID == NSWorkspace.shared.frontmostApplication?.processIdentifier {
                     readyFrame = warm
                     prewarmedFrame = nil
@@ -578,12 +600,21 @@ import AppKit
                     readyFrame = await capture()
                 }
                 guard let f = readyFrame else { return }
+                let captureMs = Int((ProcessInfo.processInfo.systemUptime - capStart) * 1000)
+                LatencyTracker.shared.recordSessionStart(
+                    mode: voiceMode ? "Voice Live" : "Text Live",
+                    prewarmHit: alreadyConnecting,
+                    connectMs: connectMs,
+                    captureMs: captureMs,
+                    jpegBytes: f.jpeg.count
+                )
                 frame = f
                 if let text {
                     let updates = steering.map { "\nUpdated user request: " + $0 }.joined()
                     steering.removeAll()
                     let context = "Task: \(text)" + updates + "\n" + describe(f)
                     live.sendFrame(f.jpeg, text: context, turnComplete: true)
+                    firstRequestSentAt = ProcessInfo.processInfo.systemUptime
                     waitingForModel = true
                     log.event("request", ["context": context])
                     emit(gen, .thinking)
@@ -704,6 +735,9 @@ import AppKit
                 waitingForModel = false
                 nudges = 0
                 step += 1
+                if step == 1, let sentAt = firstRequestSentAt {
+                    LatencyTracker.shared.recordFirstToolCall(ms: Int((ProcessInfo.processInfo.systemUptime - sentAt) * 1000))
+                }
                 log.event("reply", ["step": step, "commands": commands, "speech": speech])
                 speech = ""
                 guard step <= settings.maxSteps else { return fail(gen, "Stopped after \(settings.maxSteps) steps.") }
@@ -800,7 +834,9 @@ import AppKit
                 let settleStart = Date()
                 guard let next = await settled(after: batch, around: executor.focus, capture: { await capture(prepare: false) }) else { return }
                 if state.cancelled.contains(id) { continue }
-                log.event("settled", ["step": step, "ms": Int(Date().timeIntervalSince(settleStart) * 1000), "bytes": next.jpeg.count])
+                let settleMs = Int(Date().timeIntervalSince(settleStart) * 1000)
+                LatencyTracker.shared.recordSettle(ms: settleMs, jpegBytes: next.jpeg.count)
+                log.event("settled", ["step": step, "ms": settleMs, "bytes": next.jpeg.count])
                 frame = next
                 var effect = ""
                 if batch.touchedDesktop, let f = executor.focus,
@@ -931,7 +967,12 @@ import AppKit
         else if let front = NSWorkspace.shared.frontmostApplication?.localizedName { lines.append("Frontmost app: \(front).") }
         if executor.userInterrupted { lines.append("Prior commands were interrupted. Re-check the screen and latest request.") }
         if settings.axButtonHints, let pid = f.frontPID {
-            let buttons = ButtonLocations.centers(pid: pid, frame: f)
+            let buttons: [String]
+            if let cached = cachedButtons, cached.id == f.observationID {
+                buttons = cached.centers
+            } else {
+                buttons = ButtonLocations.centers(pid: pid, frame: f)
+            }
             if !buttons.isEmpty { lines.append("Visible button centers in reading order, X,Y on the 0-1000 grid. Match these to the picture and use the exact coordinates: " + buttons.joined(separator: " | ")) }
         }
         lines.append("observationID: " + f.observationID)

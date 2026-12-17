@@ -12,6 +12,7 @@ let package = Package(
         .target(name: "DiveKit", swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "OpenDive", dependencies: ["DiveKit"], swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "dive-bench", dependencies: ["DiveKit"], swiftSettings: [.swiftLanguageMode(.v5)]),
+        .executableTarget(name: "dive-verify", dependencies: ["DiveKit"], swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(name: "DiveKitTests", dependencies: ["DiveKit"], swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(name: "SetupTests", dependencies: ["OpenDive"], swiftSettings: [.swiftLanguageMode(.v5)]),
     ]

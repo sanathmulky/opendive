@@ -79,13 +79,18 @@ public enum PredictiveCommands {
         }
 
         // Single direct app launch: "open safari", "launch terminal", "switch to chrome"
+        let nonAppWords: Set<String> = [
+            "a", "an", "the", "my", "this", "that", "it", "link", "tab", "window", "file",
+            "folder", "page", "site", "website", "email", "message", "video", "doc", "document",
+            "button", "menu", "first", "second", "third", "last", "next", "previous", "new",
+        ]
         for prefix in ["open ", "launch ", "switch to "] where lower.hasPrefix(prefix) {
             let appName = String(trimmed.dropFirst(prefix.count))
                 .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!?")))
-            let words = appName.split(separator: " ")
+            let words = appName.split(separator: " ").map { $0.lowercased() }
             guard !appName.isEmpty, words.count <= 3,
                   !appName.contains("."), !appName.contains("/"), !appName.contains(":"),
-                  !["a", "the", "my", "this", "that", "it", "link", "tab", "window", "file", "folder"].contains(appName.lowercased()) else {
+                  !words.contains(where: { nonAppWords.contains($0) }) else {
                 return nil
             }
             return Match(lines: ["open \(appName)"], summary: "Opened \(appName)")
@@ -124,19 +129,69 @@ public enum PredictiveCommands {
     }
 }
 
-/// Pre-connects a warm Gemini Live WebSocket and pre-captures the current display while
-/// the user opens the composer or types, eliminating cold-start latency on submit.
+/// Context-aware predictive text completion for the Composer.
+/// Ranks recent personal history, frontmost-app suggestions, and instant local commands.
+public enum IntentPredictor {
+    private static let builtInInstant = [
+        "scroll down", "scroll up", "scroll down a lot", "scroll up a lot",
+        "scroll to top", "scroll to bottom", "page down", "page up",
+        "next tab", "previous tab", "new tab", "reopen tab",
+        "go back", "go forward", "reload page",
+        "zoom in", "zoom out", "reset zoom",
+        "copy", "paste", "undo", "redo", "select all",
+        "switch app", "next window", "minimize window",
+        "open Safari", "open Chrome", "open Finder", "open Terminal", "open Notes", "open Mail",
+    ]
+
+    private static let appContextual: [String: [String]] = [
+        "com.apple.Safari": ["new tab", "next tab", "previous tab", "go back", "reload page", "scroll down"],
+        "com.google.Chrome": ["new tab", "next tab", "previous tab", "go back", "reload page", "scroll down"],
+        "company.thebrowser.Browser": ["new tab", "next tab", "previous tab", "go back", "reload page", "scroll down"],
+        "com.brave.Browser": ["new tab", "next tab", "previous tab", "go back", "reload page", "scroll down"],
+        "com.apple.finder": ["go back", "open Downloads", "select all", "scroll down"],
+        "com.apple.Terminal": ["scroll down", "scroll up", "copy", "paste", "new tab"],
+        "com.microsoft.VSCode": ["next tab", "previous tab", "zoom in", "zoom out", "scroll down"],
+        "com.todesktop.230313mzl4w4u92": ["next tab", "previous tab", "scroll down", "copy", "paste"],
+    ]
+
+    /// Returns the full predicted string matching `prefix` (case-insensitive), or `nil`.
+    public static func suggest(for prefix: String, history: [String], frontBundleID: String? = nil) -> String? {
+        let trimmed = prefix.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 2 else { return nil }
+        let lower = trimmed.lowercased()
+
+        // 1. Personal history (most recent first)
+        for item in history.reversed() {
+            if item.lowercased().hasPrefix(lower), item.count > trimmed.count {
+                return item
+            }
+        }
+        // 2. Frontmost-app contextual actions
+        if let bundle = frontBundleID, let items = appContextual[bundle] {
+            for item in items where item.lowercased().hasPrefix(lower) && item.count > trimmed.count {
+                return item
+            }
+        }
+        // 3. Built-in instant local commands
+        for item in builtInInstant where item.lowercased().hasPrefix(lower) && item.count > trimmed.count {
+            return item
+        }
+        return nil
+    }
+}
+
+/// Pre-connects a warm Gemini Live WebSocket and keeps a fresh pre-captured display frame
+/// while the user opens the composer or types, eliminating cold-start latency on submit.
 @MainActor final class SessionWarmer {
     struct WarmSlot {
         let model: String
         let mediaResolution: String
-        let thinkingBudget: Int
+        let thinkingLevel: String
         let live: GeminiLive
         let createdAt: TimeInterval
-        var isReady: Bool
-        var readyTask: Task<Void, Never>?
         var frame: Frame?
         var frameTask: Task<Void, Never>?
+        var freshenTask: Task<Void, Never>?
         var expireTask: Task<Void, Never>?
     }
 
@@ -151,16 +206,16 @@ public enum PredictiveCommands {
 
         let now = ProcessInfo.processInfo.systemUptime
         let resolution = PerformanceConfig.mediaResolution
-        let budget = PerformanceConfig.thinkingBudget
+        let level = PerformanceConfig.thinkingLevel
 
-        // Reuse existing warm socket if still fresh and matching settings; just refresh screenshot if stale.
+        // Reuse existing warm socket if still fresh and matching settings; refresh frame if stale.
         if var existing = slot,
            existing.model == model,
            existing.mediaResolution == resolution,
-           existing.thinkingBudget == budget,
+           existing.thinkingLevel == level,
            now - existing.createdAt < ttlSeconds - 5,
            !existing.live.isClosed {
-            if existing.frame.map({ now - $0.capturedAt > 1.8 }) ?? true {
+            if existing.frame.map({ now - $0.capturedAt > 1.4 }) ?? true {
                 refreshFrame(for: &existing)
             }
             slot = existing
@@ -175,14 +230,20 @@ public enum PredictiveCommands {
         var fresh = WarmSlot(
             model: model,
             mediaResolution: resolution,
-            thinkingBudget: budget,
+            thinkingLevel: level,
             live: live,
-            createdAt: now,
-            isReady: false
+            createdAt: now
         )
 
-        // Pre-capture & pre-encode JPEG on a background task immediately.
+        // Pre-capture & pre-encode JPEG immediately, then keep it fresh every 1.5 s while open.
         refreshFrame(for: &fresh)
+        fresh.freshenTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled, let self, self.slot != nil else { return }
+                await self.freshenIfChanged()
+            }
+        }
 
         // Auto-expire if user closes composer or leaves it idle.
         fresh.expireTask = Task { [weak self] in
@@ -205,6 +266,24 @@ public enum PredictiveCommands {
         }
     }
 
+    private func freshenIfChanged() async {
+        guard let current = slot else { return }
+        let display = ScreenCapture.displayUnderPointer()
+        guard let next = try? await ScreenCapture.capture(display: display) else { return }
+        guard !Task.isCancelled, let still = slot, still.createdAt == current.createdAt else { return }
+        if let prev = still.frame,
+           prev.displayID == next.displayID,
+           prev.frontPID == next.frontPID,
+           let delta = FrameDiff.change(prev, next, region: CGRect(x: 0, y: 0, width: 1000, height: 1000)),
+           delta < 0.8 {
+            // Pixels unchanged: keep already-encoded JPEG, just avoid wasteful re-encode.
+            return
+        }
+        await next.prepareJPEG()
+        guard !Task.isCancelled else { return }
+        storeFrame(next)
+    }
+
     private func storeFrame(_ frame: Frame) {
         guard slot != nil else { return }
         slot?.frame = frame
@@ -216,10 +295,11 @@ public enum PredictiveCommands {
         slot = nil
         current.expireTask?.cancel()
         current.frameTask?.cancel()
+        current.freshenTask?.cancel()
         let now = ProcessInfo.processInfo.systemUptime
         guard current.model == model,
               current.mediaResolution == PerformanceConfig.mediaResolution,
-              current.thinkingBudget == PerformanceConfig.thinkingBudget,
+              current.thinkingLevel == PerformanceConfig.thinkingLevel,
               now - current.createdAt < ttlSeconds,
               !current.live.isClosed else {
             current.live.close(nil)
@@ -227,7 +307,7 @@ public enum PredictiveCommands {
         }
         let usableFrame: Frame?
         if let f = current.frame,
-           now - f.capturedAt < 2.2,
+           now - f.capturedAt < 3.0,
            f.displayID == ScreenCapture.displayUnderPointer(),
            f.frontPID == NSWorkspace.shared.frontmostApplication?.processIdentifier {
             usableFrame = f
@@ -242,7 +322,7 @@ public enum PredictiveCommands {
         slot = nil
         current.expireTask?.cancel()
         current.frameTask?.cancel()
-        current.readyTask?.cancel()
+        current.freshenTask?.cancel()
         current.live.close(nil)
     }
 }

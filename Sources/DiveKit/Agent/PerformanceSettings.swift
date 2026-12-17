@@ -172,6 +172,7 @@ public enum PerformanceConfig {
     ]
 
     public static let mediaResolutions = ["LOW", "MEDIUM", "HIGH"]
+    public static let thinkingLevels = ["AUTO", "LOW", "MEDIUM", "HIGH"]
 
     private static var d: UserDefaults { .standard }
 
@@ -203,10 +204,13 @@ public enum PerformanceConfig {
         set { d.set(newValue.uppercased(), forKey: "mediaResolution") }
     }
 
-    /// -1 = model default (auto), 0 = thinking disabled (fastest), >0 = explicit token budget.
-    public static var thinkingBudget: Int {
-        get { int("thinkingBudget", default: 0) }
-        set { d.set(newValue, forKey: "thinkingBudget") }
+    /// "AUTO" = omit thinkingConfig (recommended for Gemini Live), or "LOW" / "MEDIUM" / "HIGH".
+    public static var thinkingLevel: String {
+        get {
+            let v = (d.string(forKey: "thinkingLevel") ?? "AUTO").uppercased()
+            return thinkingLevels.contains(v) ? v : "AUTO"
+        }
+        set { d.set(newValue.uppercased(), forKey: "thinkingLevel") }
     }
 
     public static var cursorSpeed: CursorSpeedProfile {
@@ -300,7 +304,7 @@ public enum PerformanceConfig {
     public static func resetToFastDefaults() {
         model = "gemini-4-live"
         mediaResolution = "MEDIUM"
-        thinkingBudget = 0
+        thinkingLevel = "AUTO"
         cursorSpeed = .turbo
         predictivePrewarm = true
         instantLocalCommands = true

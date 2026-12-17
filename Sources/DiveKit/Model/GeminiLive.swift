@@ -74,12 +74,12 @@ public final class GeminiLive: LiveTransport, @unchecked Sendable {
     }
 
     /// A/B knobs (Settings or defaults write io.opendive.agent …): mediaResolution LOW|MEDIUM|HIGH,
-    /// thinkingBudget (Int; 0 = fastest/no thinking, -1 = model default).
+    /// thinkingLevel AUTO|LOW|MEDIUM|HIGH (AUTO omits thinkingConfig for model-optimal live latency).
     static func generationConfig() -> [String: Any] {
         var c: [String: Any] = ["responseModalities": ["AUDIO"],
                                 "mediaResolution": "MEDIA_RESOLUTION_" + PerformanceConfig.mediaResolution]
-        let budget = PerformanceConfig.thinkingBudget
-        if budget >= 0 { c["thinkingConfig"] = ["thinkingBudget": budget] }
+        let level = PerformanceConfig.thinkingLevel
+        if level != "AUTO" { c["thinkingConfig"] = ["thinkingLevel": level] }
         return c
     }
 

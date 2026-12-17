@@ -84,8 +84,8 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     @Published var mediaResolution: String = PerformanceConfig.mediaResolution {
         didSet { PerformanceConfig.mediaResolution = mediaResolution; onChange?() }
     }
-    @Published var thinkingBudget: Int = PerformanceConfig.thinkingBudget {
-        didSet { PerformanceConfig.thinkingBudget = thinkingBudget; onChange?() }
+    @Published var thinkingLevel: String = PerformanceConfig.thinkingLevel {
+        didSet { PerformanceConfig.thinkingLevel = thinkingLevel; onChange?() }
     }
     @Published var maxSteps: Int = PerformanceConfig.maxSteps {
         didSet { PerformanceConfig.maxSteps = maxSteps; onChange?() }
@@ -150,12 +150,17 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     @Published var hasScreenRecording: Bool = CGPreflightScreenCaptureAccess()
     @Published var micStatus: String = VoiceIO.permission
 
+    // Live Telemetry & Local Benchmark
+    @Published var telemetry: LatencySnapshot = LatencyTracker.shared.snapshot
+    @Published var runningBenchmark: Bool = false
+    @Published var benchmarkSummary: String = ""
+
     func refresh() {
         apiKeyStatus = Credentials.keySourceDescription()
         hasKeychainKey = Credentials.hasSavedKeychainKey
         modelID = PerformanceConfig.model
         mediaResolution = PerformanceConfig.mediaResolution
-        thinkingBudget = PerformanceConfig.thinkingBudget
+        thinkingLevel = PerformanceConfig.thinkingLevel
         maxSteps = PerformanceConfig.maxSteps
         cursorSpeed = PerformanceConfig.cursorSpeed
         predictivePrewarm = PerformanceConfig.predictivePrewarm
@@ -173,7 +178,34 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         pinSessionPanel = PerformanceConfig.pinSessionPanel
         shareStartingAppOnly = PerformanceConfig.shareStartingAppOnly
         shareStartingDisplayOnly = PerformanceConfig.shareStartingDisplayOnly
+        telemetry = LatencyTracker.shared.snapshot
+        LatencyTracker.shared.onUpdate = { [weak self] snap in self?.telemetry = snap }
         refreshPermissions()
+    }
+
+    func runLocalBenchmark() {
+        guard !runningBenchmark else { return }
+        runningBenchmark = true
+        benchmarkSummary = "Running local benchmark…"
+        Task {
+            let r = await LatencyTracker.runLocalBenchmark()
+            var parts = [
+                String(format: "%dx%d (%d KB)", r.width, r.height, r.jpegKB),
+                String(format: "JPEG %.1f ms", r.jpegEncodeMs),
+                String(format: "Diff %.2f ms", r.frameDiffMs),
+                String(format: "Packet %.2f ms", r.packetMs),
+            ]
+            if let cold = r.captureMs, let cached = r.cachedCaptureMs {
+                parts.append(String(format: "Capture %.0f ms (cached %.0f ms)", cold, cached))
+            }
+            benchmarkSummary = parts.joined(separator: " · ")
+            runningBenchmark = false
+        }
+    }
+
+    func clearTelemetry() {
+        LatencyTracker.shared.reset()
+        telemetry = LatencyTracker.shared.snapshot
     }
 
     func refreshPermissions() {
@@ -350,13 +382,14 @@ private struct GeneralSettingsPane: View {
                 }
 
                 HStack {
-                    Text("Thinking Budget").frame(width: 150, alignment: .leading)
-                    Picker("", selection: $model.thinkingBudget) {
-                        Text("Off · 0 (Fastest)").tag(0)
-                        Text("Auto (Model Default)").tag(-1)
-                        Text("Light (512)").tag(512)
-                        Text("Deep (1024)").tag(1024)
+                    Text("Thinking Level").frame(width: 150, alignment: .leading)
+                    Picker("", selection: $model.thinkingLevel) {
+                        Text("Auto (Fastest Live)").tag("AUTO")
+                        Text("Low").tag("LOW")
+                        Text("Medium").tag("MEDIUM")
+                        Text("High").tag("HIGH")
                     }
+                    .pickerStyle(.segmented)
                     .labelsHidden()
                 }
 
@@ -447,6 +480,33 @@ private struct SpeedSettingsPane: View {
                     Slider(value: $model.jpegQuality, in: 0.45...0.90, step: 0.05)
                     Text("\(Int((model.jpegQuality * 100).rounded()))%").monospacedDigit().frame(width: 48, alignment: .trailing)
                 }
+            }
+        }
+
+        SettingsCard(title: "Live Telemetry & Diagnostics") {
+            let t = model.telemetry
+            HStack(spacing: 14) {
+                MetricBadge(label: "Last Mode", value: t.lastMode)
+                MetricBadge(label: "Connect", value: t.connectMs.map { "\($0) ms" } ?? "—")
+                MetricBadge(label: "Capture", value: t.captureMs.map { "\($0) ms" } ?? "—")
+                MetricBadge(label: "1st Action", value: t.firstToolCallMs.map { "\($0) ms" } ?? "—")
+                MetricBadge(label: "Settle", value: t.settleMs.map { "\($0) ms" } ?? "—")
+            }
+            HStack {
+                Text("Runs: \(t.totalRuns) · Pre-warm hits: \(t.prewarmHits) · Instant local: \(t.instantRuns)")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(model.runningBenchmark ? "Benchmarking…" : "Run Speed Benchmark") { model.runLocalBenchmark() }
+                    .disabled(model.runningBenchmark)
+                    .controlSize(.small)
+                if t.totalRuns > 0 {
+                    Button("Clear") { model.clearTelemetry() }.controlSize(.small)
+                }
+            }
+            if !model.benchmarkSummary.isEmpty {
+                Text(model.benchmarkSummary)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -565,6 +625,19 @@ private struct SettingsCard<Content: View>: View {
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08), lineWidth: 1))
             )
         }
+    }
+}
+
+private struct MetricBadge: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption2).foregroundStyle(.secondary)
+            Text(value).font(.caption.monospacedDigit().weight(.semibold))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

@@ -8,11 +8,25 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUNDLE_ID="${OPENDIVE_BUNDLE_ID:-io.opendive.agent}"
-# Use fingerprints to disambiguate renewed certificates with the same name.
-# Only retry another certificate for the same identity, never another team.
-IDENTITIES="${OPENDIVE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning |
-  awk -F'"' '/Apple Development/ {if (!name) name=$2; if ($2==name) {split($1,a," "); print a[2]}}')}"
-IDENTITIES="${IDENTITIES:--}"
+LOCAL_KC="$HOME/Library/Keychains/opendive-signing.keychain-db"
+LOCAL_PASS="$HOME/Library/Application Support/OpenDive/signing-keychain.pass"
+KEYCHAIN_ARGS=()
+RESTORE_KEYCHAINS=""
+if [ -z "${OPENDIVE_SIGN_IDENTITY:-}" ] && [ -f "$LOCAL_KC" ] && [ -f "$LOCAL_PASS" ]; then
+  security unlock-keychain -p "$(cat "$LOCAL_PASS")" "$LOCAL_KC" 2>/dev/null || true
+  LOCAL_HASH="$(security find-identity -p codesigning "$LOCAL_KC" 2>/dev/null | awk '/"OpenDive Local Signing"/ {print $2; exit}')"
+  if [ -n "$LOCAL_HASH" ]; then
+    IDENTITIES="$LOCAL_HASH"
+    KEYCHAIN_ARGS=(--keychain "$LOCAL_KC")
+  fi
+fi
+if [ -z "${IDENTITIES:-}" ]; then
+  # Use fingerprints to disambiguate renewed certificates with the same name.
+  # Only retry another certificate for the same identity, never another team.
+  IDENTITIES="${OPENDIVE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning |
+    awk -F'"' '/Apple Development/ {if (!name) name=$2; if ($2==name) {split($1,a," "); print a[2]}}')}"
+  IDENTITIES="${IDENTITIES:--}"
+fi
 
 # Fail loudly: never package a stale binary left over from an earlier successful build.
 if ! LOG=$(swift build -c release --product OpenDive 2>&1); then
@@ -64,7 +78,7 @@ cat > "$C/Info.plist" <<PLIST
 PLIST
 SIGNED=false
 while IFS= read -r IDENTITY; do
-  if LOG=$( { codesign --force --sign "$IDENTITY" --timestamp=none --identifier "$BUNDLE_ID" "$APP" &&
+  if LOG=$( { codesign --force --sign "$IDENTITY" ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --timestamp=none --identifier "$BUNDLE_ID" "$APP" &&
                codesign --verify --strict "$APP"; } 2>&1); then
     SIGNED=true
     break

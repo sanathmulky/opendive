@@ -1,4 +1,5 @@
 import AppKit
+import DiveKit
 
 /// Composer: a glass capsule ("Control computer") that flies out of the Dock,
 /// with a dismiss × on its corner and a microphone (macOS Dictation). On submit it flies to
@@ -45,6 +46,8 @@ import AppKit
 
     private let panel = KeyPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     private let field = NSTextField()
+    private let ghostField = NSTextField(labelWithString: "")
+    private var currentPrediction: String?
     private var history: [String] = UserDefaults.standard.stringArray(forKey: "launcherHistory") ?? []
     private var historyIndex: Int?
     private var hiding = false
@@ -193,6 +196,14 @@ import AppKit
         root.addSubview(glass)
         root.addSubview(rim)
 
+        ghostField.frame = NSRect(x: 28, y: (Self.capsule.height - 24) / 2, width: Self.capsule.width - 28 - 90, height: 24)
+        ghostField.font = .systemFont(ofSize: 18, weight: .medium)
+        ghostField.textColor = NSColor(white: 0.45, alpha: 0.55)
+        ghostField.isBordered = false; ghostField.drawsBackground = false; ghostField.isEditable = false; ghostField.isSelectable = false
+        ghostField.lineBreakMode = .byClipping
+        ghostField.autoresizingMask = [.width]
+        glass.addSubview(ghostField)
+
         field.frame = NSRect(x: 26, y: (Self.capsule.height - 24) / 2, width: Self.capsule.width - 26 - 90, height: 24)
         setPlaceholder("Control computer")
         field.font = .systemFont(ofSize: 18, weight: .medium)
@@ -266,8 +277,51 @@ import AppKit
 
     // MARK: keys
 
+    func controlTextDidChange(_ obj: Notification) {
+        updatePrediction()
+    }
+
+    private func updatePrediction() {
+        let typed = field.stringValue
+        guard !typed.isEmpty,
+              let suggestion = IntentPredictor.suggest(
+                for: typed,
+                history: history,
+                frontBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+              ) else {
+            currentPrediction = nil
+            ghostField.stringValue = ""
+            return
+        }
+        currentPrediction = suggestion
+        // Render typed prefix transparently so only the predicted suffix is visible behind the text field.
+        let suffix = String(suggestion.dropFirst(typed.count))
+        let attr = NSMutableAttributedString(string: typed, attributes: [
+            .font: NSFont.systemFont(ofSize: 18, weight: .medium),
+            .foregroundColor: NSColor.clear,
+        ])
+        attr.append(NSAttributedString(string: suffix, attributes: [
+            .font: NSFont.systemFont(ofSize: 18, weight: .medium),
+            .foregroundColor: NSColor(white: 0.42, alpha: 0.52),
+        ]))
+        ghostField.attributedStringValue = attr
+    }
+
+    private func clearPrediction() {
+        currentPrediction = nil
+        ghostField.stringValue = ""
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         switch selector {
+        case #selector(NSResponder.insertTab(_:)):
+            if let prediction = currentPrediction {
+                field.stringValue = prediction
+                field.currentEditor()?.moveToEndOfDocument(nil)
+                clearPrediction()
+                return true
+            }
+            return false
         case #selector(NSResponder.insertNewline(_:)):
             let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, canSubmit() else { return true }
@@ -277,21 +331,25 @@ import AppKit
             UserDefaults.standard.set(history, forKey: "launcherHistory")
             historyIndex = nil
             field.stringValue = ""
+            clearPrediction()
             flyToPointer()
             onSubmit?(text)
             return true
         case #selector(NSResponder.cancelOperation(_:)):
+            clearPrediction()
             dismiss(); return true
         case #selector(NSResponder.moveUp(_:)):
             guard !history.isEmpty else { return false }
             let i = max(0, (historyIndex ?? history.count) - 1)
             historyIndex = i; field.stringValue = history[i]
+            clearPrediction()
             field.currentEditor()?.moveToEndOfDocument(nil)
             return true
         case #selector(NSResponder.moveDown(_:)):
             guard let i = historyIndex else { return false }
             if i + 1 < history.count { historyIndex = i + 1; field.stringValue = history[i + 1] }
             else { historyIndex = nil; field.stringValue = "" }
+            clearPrediction()
             return true
         default:
             return false
